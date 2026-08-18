@@ -1,0 +1,184 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+<title>ICM-42688 姿态监测</title>
+<style>
+  body{margin:0;background:#0d1117;color:#e6edf3;font-family:-apple-system,"Segoe UI",Roboto,"PingFang SC","Microsoft YaHei",sans-serif;text-align:center}
+  h1{font-size:20px;margin:16px 0 4px;font-weight:600}
+  #status{font-size:13px;color:#58a6ff;margin-bottom:12px}
+  canvas{width:min(92vw,420px);height:auto;background:#161b22;border:1px solid #30363d;border-radius:12px}
+  .grid{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;max-width:420px;margin:14px auto 28px;padding:0 12px}
+  .cell{background:#161b22;border:1px solid #30363d;border-radius:10px;padding:8px 4px}
+  .cell .k{font-size:11px;color:#8b949e}
+  .cell .v{font-size:17px;font-weight:700;margin-top:2px;font-variant-numeric:tabular-nums}
+</style>
+</head>
+<body>
+<h1>ICM-42688 姿态监测</h1>
+<div id="status">连接中...</div>
+<canvas id="cube" width="420" height="420"></canvas>
+<div class="grid">
+  <div class="cell"><div class="k">Roll</div><div class="v" id="roll">0.00</div></div>
+  <div class="cell"><div class="k">Pitch</div><div class="v" id="pitch">0.00</div></div>
+  <div class="cell"><div class="k">Yaw</div><div class="v" id="yaw">0.00</div></div>
+  <div class="cell"><div class="k">Acc X</div><div class="v" id="ax">0.00</div></div>
+  <div class="cell"><div class="k">Acc Y</div><div class="v" id="ay">0.00</div></div>
+  <div class="cell"><div class="k">Acc Z</div><div class="v" id="az">0.00</div></div>
+  <div class="cell"><div class="k">Gyro X</div><div class="v" id="gx">0.00</div></div>
+  <div class="cell"><div class="k">Gyro Y</div><div class="v" id="gy">0.00</div></div>
+  <div class="cell"><div class="k">Gyro Z</div><div class="v" id="gz">0.00</div></div>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+<script>
+// ---- Supabase 配置 ----
+var SUPABASE_URL = "https://hehczdnfsoqtwdwaglcx.supabase.co";
+var SUPABASE_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImhlaGN6ZG5mc29xdHdkd2FnbGN4Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODcwNTU5OTgsImV4cCI6MjEwMjYzMTk5OH0.1INvGBFr1B45SefSfT_aQOVglBLaBclhKoRbOI7L6nw";
+var sb = supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
+
+// ---- 最新数据 ----
+var st={roll:0,pitch:0,yaw:0,ax:0,ay:0,az:0,gx:0,gy:0,gz:0};
+
+// ---- 立方体（近似传感器外形）----
+var HX=0.7,HY=0.45,HZ=0.15;
+var verts=[
+ [-HX,-HY,-HZ],[HX,-HY,-HZ],[HX,HY,-HZ],[-HX,HY,-HZ],
+ [-HX,-HY,HZ],[HX,-HY,HZ],[HX,HY,HZ],[-HX,HY,HZ]
+];
+var faces=[[0,1,2,3],[4,5,6,7],[0,1,5,4],[3,2,6,7],[0,3,7,4],[1,2,6,5]];
+var edges=[[0,1],[1,2],[2,3],[3,0],[4,5],[5,6],[6,7],[7,4],[0,4],[1,5],[2,6],[3,7]];
+var fcolors=['#6e7681','#ff9933','#4d88ff','#3fa53f','#b05050','#e64545'];
+var acolors=['#ff4d4d','#3fbf3f','#4d79ff'];
+
+// 欧拉角(ZYX) -> 四元数 -> 旋转矩阵，与 ESP32 侧一致
+function eulerToQuat(r,p,y){
+ var d2r=Math.PI/180;
+ var cr=Math.cos(r*0.5*d2r),sr=Math.sin(r*0.5*d2r);
+ var cp=Math.cos(p*0.5*d2r),sp=Math.sin(p*0.5*d2r);
+ var cy=Math.cos(y*0.5*d2r),sy=Math.sin(y*0.5*d2r);
+ return [
+  cr*cp*cy+sr*sp*sy,
+  sr*cp*cy-cr*sp*sy,
+  cr*sp*cy+sr*cp*sy,
+  cr*cp*sy-sr*sp*cy
+ ];
+}
+function q2r(q){
+ var w=q[0],x=q[1],y=q[2],z=q[3];
+ return [
+  [1-2*(y*y+z*z),2*(x*y-w*z),2*(x*z+w*y)],
+  [2*(x*y+w*z),1-2*(x*x+z*z),2*(y*z-w*x)],
+  [2*(x*z-w*y),2*(y*z+w*x),1-2*(x*x+y*y)]
+ ];
+}
+function mv(R,v){
+ return [R[0][0]*v[0]+R[0][1]*v[1]+R[0][2]*v[2],
+         R[1][0]*v[0]+R[1][1]*v[1]+R[1][2]*v[2],
+         R[2][0]*v[0]+R[2][1]*v[1]+R[2][2]*v[2]];
+}
+
+function render(){
+ var c=document.getElementById('cube'),x=c.getContext('2d');
+ var w=c.width,h=c.height;
+ x.clearRect(0,0,w,h);
+ var q=eulerToQuat(st.roll,st.pitch,st.yaw);
+ var R=q2r(q);
+ var p=verts.map(function(v){return mv(R,v);});
+ var cx=w/2,cy=h/2,dist=4.5,sc=Math.min(w,h)/2.6;
+ function proj(v){
+  var s=dist/(dist+v[2]);
+  return [cx+v[0]*sc*s, cy-v[1]*sc*s, v[2]];
+ }
+ var p2=p.map(proj);
+
+ // 画家算法：按面平均深度排序（z 越小越远，先画）
+ var order=faces.map(function(f,i){return {i:i,d:(p[f[0]][2]+p[f[1]][2]+p[f[2]][2]+p[f[3]][2])/4};});
+ order.sort(function(a,b){return a.d-b.d;});
+
+ for(var oi=0;oi<order.length;oi++){
+  var f=faces[order[oi].i];
+  x.beginPath();
+  x.moveTo(p2[f[0]][0],p2[f[0]][1]);
+  for(var k=1;k<f.length;k++)x.lineTo(p2[f[k]][0],p2[f[k]][1]);
+  x.closePath();
+  x.fillStyle=fcolors[order[oi].i];
+  x.globalAlpha=0.55;
+  x.fill();
+  x.globalAlpha=1;
+  x.strokeStyle='rgba(255,255,255,0.15)';
+  x.lineWidth=1;
+  x.stroke();
+ }
+
+ // 棱
+ x.strokeStyle='#c9d1d9';
+ x.lineWidth=1.6;
+ for(var e=0;e<edges.length;e++){
+  var a=edges[e][0],b=edges[e][1];
+  x.beginPath();
+  x.moveTo(p2[a][0],p2[a][1]);
+  x.lineTo(p2[b][0],p2[b][1]);
+  x.stroke();
+ }
+
+ // 本体三轴（R 列向量）
+ var alen=1.0;
+ for(var k=0;k<3;k++){
+  var d=[R[0][k],R[1][k],R[2][k]];
+  var o=proj([0,0,0]);
+  var t=proj([d[0]*alen,d[1]*alen,d[2]*alen]);
+  x.strokeStyle=acolors[k];
+  x.lineWidth=2.6;
+  x.beginPath();
+  x.moveTo(o[0],o[1]);
+  x.lineTo(t[0],t[1]);
+  x.stroke();
+ }
+}
+
+function up(){
+ function s(id,v){var e=document.getElementById(id);if(e)e.textContent=v;}
+ s('roll',st.roll.toFixed(2));
+ s('pitch',st.pitch.toFixed(2));
+ s('yaw',st.yaw.toFixed(2));
+ s('ax',st.ax.toFixed(3));
+ s('ay',st.ay.toFixed(3));
+ s('az',st.az.toFixed(3));
+ s('gx',st.gx.toFixed(2));
+ s('gy',st.gy.toFixed(2));
+ s('gz',st.gz.toFixed(2));
+}
+
+function applyData(row){
+ st.roll=row.roll||0; st.pitch=row.pitch||0; st.yaw=row.yaw||0;
+ st.ax=row.ax||0; st.ay=row.ay||0; st.az=row.az||0;
+ st.gx=row.gx||0; st.gy=row.gy||0; st.gz=row.gz||0;
+ render();up();
+ document.getElementById('status').textContent='已连接（实时）';
+}
+
+// 页面加载时先读最新一条
+async function loadLatest(){
+ var r=await sb.from('sensor_data').select('*').order('id',{ascending:false}).limit(1);
+ if(r.data && r.data.length>0) applyData(r.data[0]);
+}
+
+// 订阅新数据（实时推送）
+sb.channel('sensor-data')
+  .on('postgres_changes',{event:'INSERT',schema:'public',table:'sensor_data'},function(payload){
+    applyData(payload.new);
+  })
+  .subscribe(function(status){
+    if(status==='SUBSCRIBED'){
+      if(document.getElementById('status').textContent.indexOf('已连接')<0){
+        document.getElementById('status').textContent='等待数据...';
+      }
+    }
+  });
+
+loadLatest();
+</script>
+</body>
+</html>
