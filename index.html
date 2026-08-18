@@ -38,8 +38,12 @@ var SUPABASE_URL = "https://hehczdnfsoqtwdwaglcx.supabase.co";
 var SUPABASE_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImhlaGN6ZG5mc29xdHdkd2FnbGN4Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODcwNTU5OTgsImV4cCI6MjEwMjYzMTk5OH0.1INvGBFr1B45SefSfT_aQOVglBLaBclhKoRbOI7L6nw";
 var sb = supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
 
-// ---- 最新数据 ----
+// ---- 最新数据（数值面板直接显示）----
 var st={roll:0,pitch:0,yaw:0,ax:0,ay:0,az:0,gx:0,gy:0,gz:0};
+
+// ---- 姿态四元数：curQ 当前显示（平滑），tgtQ 目标（来自最新数据）----
+var curQ=[1,0,0,0];
+var tgtQ=[1,0,0,0];
 
 // ---- 立方体（近似传感器外形）----
 var HX=0.7,HY=0.45,HZ=0.15;
@@ -52,7 +56,7 @@ var edges=[[0,1],[1,2],[2,3],[3,0],[4,5],[5,6],[6,7],[7,4],[0,4],[1,5],[2,6],[3,
 var fcolors=['#6e7681','#ff9933','#4d88ff','#3fa53f','#b05050','#e64545'];
 var acolors=['#ff4d4d','#3fbf3f','#4d79ff'];
 
-// 欧拉角(ZYX) -> 四元数 -> 旋转矩阵，与 ESP32 侧一致
+// 欧拉角(ZYX) -> 四元数，与 ESP32 侧一致
 function eulerToQuat(r,p,y){
  var d2r=Math.PI/180;
  var cr=Math.cos(r*0.5*d2r),sr=Math.sin(r*0.5*d2r);
@@ -65,6 +69,30 @@ function eulerToQuat(r,p,y){
   cr*cp*sy-sr*sp*cy
  ];
 }
+
+// 四元数归一化
+function qnorm(q){
+ var l=Math.sqrt(q[0]*q[0]+q[1]*q[1]+q[2]*q[2]+q[3]*q[3]);
+ if(l<1e-9)return [1,0,0,0];
+ return [q[0]/l,q[1]/l,q[2]/l,q[3]/l];
+}
+
+// 四元数球面插值 slerp（正确处理角度环绕）
+function slerp(qa,qb,t){
+ var dot=qa[0]*qb[0]+qa[1]*qb[1]+qa[2]*qb[2]+qa[3]*qb[3];
+ var b0=qb[0],b1=qb[1],b2=qb[2],b3=qb[3];
+ if(dot<0){b0=-b0;b1=-b1;b2=-b2;b3=-b3;dot=-dot;}
+ if(dot>0.9995){
+  return qnorm([qa[0]+(b0-qa[0])*t,qa[1]+(b1-qa[1])*t,qa[2]+(b2-qa[2])*t,qa[3]+(b3-qa[3])*t]);
+ }
+ var theta0=Math.acos(Math.min(dot,1.0));
+ var theta=theta0*t;
+ var s0=Math.cos(theta)-dot*Math.sin(theta)/Math.sin(theta0);
+ var s1=Math.sin(theta)/Math.sin(theta0);
+ return qnorm([s0*qa[0]+s1*b0,s0*qa[1]+s1*b1,s0*qa[2]+s1*b2,s0*qa[3]+s1*b3]);
+}
+
+// 四元数 -> 旋转矩阵
 function q2r(q){
  var w=q[0],x=q[1],y=q[2],z=q[3];
  return [
@@ -79,11 +107,11 @@ function mv(R,v){
          R[2][0]*v[0]+R[2][1]*v[1]+R[2][2]*v[2]];
 }
 
-function render(){
+// 用四元数渲染立方体
+function renderQ(q){
  var c=document.getElementById('cube'),x=c.getContext('2d');
  var w=c.width,h=c.height;
  x.clearRect(0,0,w,h);
- var q=eulerToQuat(st.roll,st.pitch,st.yaw);
  var R=q2r(q);
  var p=verts.map(function(v){return mv(R,v);});
  var cx=w/2,cy=h/2,dist=4.5,sc=Math.min(w,h)/2.6;
@@ -151,12 +179,21 @@ function up(){
  s('gz',st.gz.toFixed(2));
 }
 
+// 收到新数据：更新目标姿态（3D 由动画循环平滑过渡过去）
 function applyData(row){
  st.roll=row.roll||0; st.pitch=row.pitch||0; st.yaw=row.yaw||0;
  st.ax=row.ax||0; st.ay=row.ay||0; st.az=row.az||0;
  st.gx=row.gx||0; st.gy=row.gy||0; st.gz=row.gz||0;
- render();up();
+ tgtQ=eulerToQuat(st.roll,st.pitch,st.yaw);
+ up();
  document.getElementById('status').textContent='已连接（实时）';
+}
+
+// 连续渲染循环：每帧把 curQ 向 tgtQ 平滑插值，实现流畅跟随
+function animate(){
+ curQ=slerp(curQ,tgtQ,0.25);
+ renderQ(curQ);
+ requestAnimationFrame(animate);
 }
 
 // 页面加载时先读最新一条
@@ -179,6 +216,7 @@ sb.channel('sensor-data')
   });
 
 loadLatest();
+requestAnimationFrame(animate);
 </script>
 </body>
 </html>
